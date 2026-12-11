@@ -77,7 +77,7 @@ namespace redis {
         static fn readReply(conn: TcpStream) -> any {
             let line = conn.readLine();
             if (line == "" && conn.eof()) { throw new NetError("the connection closed while reading a reply"); }
-            if (line.length == 0) { throw new NetError("empty reply line"); }
+            if (line == "") { throw new NetError("empty reply line"); }
             let kind = line[0];
             if (kind == ('+' as byte)) { return line[1..]; }
             if (kind == ('-' as byte)) { throw new RedisError(line[1..]); }

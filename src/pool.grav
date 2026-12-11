@@ -29,9 +29,18 @@ namespace redis {
         // A connection for this thread (waits while all are lent out); give it back with release().
         fn acquire() -> RedisConnection {
             self.slots.acquire();
+            return self.take();
+        }
+        // The same, waiting no longer than `ctx` allows: its CancelledError or
+        // TimeoutError when it ends first.
+        fn acquire(ctx: Context) -> RedisConnection {
+            self.slots.acquire(ctx);
+            return self.take();
+        }
+        private fn take() -> RedisConnection {
             self.lock.lock();
             let c: RedisConnection = null;
-            while (self.idle.size() > 0 && c == null) {
+            while (!self.idle.isEmpty() && c == null) {
                 let x = self.idle.pop();
                 if (x.isOpen()) { c = x; }
             }
@@ -57,6 +66,14 @@ namespace redis {
         fn with(body: fn(RedisConnection)) {
             let c = self.acquire();
             try { body(c); } catch (e: Exception) { self.release(c); throw e; }
+            self.release(c);
+        }
+        // Lends a connection to `body` within `ctx`: waiting for one, and every
+        // command `body` sends, end when the context does. See
+        // RedisConnection.within.
+        fn with(ctx: Context, body: fn(RedisConnection)) {
+            let c = self.acquire(ctx);
+            try { c.within(ctx, body); } catch (e: Exception) { self.release(c); throw e; }
             self.release(c);
         }
         // Connections opened so far.

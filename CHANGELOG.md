@@ -6,6 +6,27 @@ compiler versions it builds with.
 
 ## Unreleased
 
+### Requirements
+
+- Needs grav 1.17.0 or later (for `Context` and tracing).
+
+### Deadlines and cancellation
+
+- `RedisPool.acquire(ctx)` and `RedisPool.with(ctx, body)`: waiting for a
+  connection ends when the context does, and `with` bounds every command
+  `body` sends by the context's deadline.
+- `RedisConnection.within(ctx, body)`: every read and write in `body` is bounded
+  by the context's deadline; a server that does not answer in time ends the wait
+  with `TimeoutError("deadline exceeded")`, and the connection, which still owes
+  a reply, is closed.
+
+### Tracing
+
+- Inside a span of `Tracer.global()`, commands, pipelines and transactions are
+  OpenTelemetry client spans (`redis GET`, `redis PIPELINE`, `redis MULTI`) with
+  the database attributes, failed when the command fails. Untraced code runs as
+  fast as before (the benchmark's 30,000 SETs and GETs: within noise).
+
 ## 0.2.2 (2026-11-28)
 
 ### Fixes

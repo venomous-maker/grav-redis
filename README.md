@@ -230,6 +230,34 @@ A connection handed back with a `MULTI` or a `WATCH` still open is reset
 before it is lent again; one that left nothing open goes back as it is, with
 no extra round trip.
 
+## Deadlines and cancellation
+
+A `Context` (grav 1.17's `std/concurrency`) bounds how long work may wait on
+Redis. `pool.with(ctx, body)` waits for a connection no longer than the context
+allows, then runs `body` with every read and write bounded by its deadline:
+
+```typescript
+// inside an HTTP handler: give up when the request's time is up
+pool.with(req.context(), fn(r: RedisConnection) {
+    r.command("BLPOP", ["jobs", 5])
+})
+```
+
+A context that ends first throws its error: `TimeoutError("deadline
+exceeded")` or `CancelledError`. A wait cut short leaves a reply owed, so that
+connection is closed (the pool opens a fresh one). `conn.within(ctx, body)`
+does the same on a connection of your own.
+
+## Tracing
+
+Inside a span of `Tracer.global()` (grav 1.17's `std/sys/trace`), say a request a
+traced HTTP server is answering, each command, pipeline and transaction is a
+client span: `redis GET`, `redis PIPELINE`, `redis MULTI`, with
+`db.system.name`, `db.operation.name`, `db.namespace`, `server.address` and
+`server.port`, and the batch size for pipelines and transactions. A command
+that fails marks its span failed. Outside a span, or with no exporter set,
+nothing is recorded and a command costs what it did.
+
 ## Errors
 
 `RedisError` (an `Exception`) for a `-ERR ...` reply; `.code` is its leading

@@ -89,7 +89,7 @@ namespace redis {
             let close = Str.lastIndexOf(authority, "]");
             let colon = Str.lastIndexOf(authority, ":");
             if (colon > close) {
-                o.port = Format.toIntOr(authority[colon + 1..], -1) as int;
+                o.port = Format.toIntOr(authority[colon + 1..], -1);
                 if (o.port <= 0 || o.port > 65535) { throw new ValueError("bad port in Redis URL: " + url); }
                 authority = authority[..colon];
             }
@@ -101,8 +101,8 @@ namespace redis {
                 let key = eq >= 0 ? pair[..eq] : pair;
                 let value = eq >= 0 ? Url.decode(pair[eq + 1..]) : "";
                 switch (key) {
-                    case "timeout": o.timeoutMs = Format.toIntOr(value, o.timeoutMs) as int
-                    case "connectTimeout": o.connectTimeoutMs = Format.toIntOr(value, o.connectTimeoutMs) as int
+                    case "timeout": o.timeoutMs = Format.toIntOr(value, o.timeoutMs)
+                    case "connectTimeout": o.connectTimeoutMs = Format.toIntOr(value, o.connectTimeoutMs)
                     default: throw new ValueError("unknown Redis URL option '" + key + "' (timeout, connectTimeout): " + url)
                 }
             }
@@ -117,7 +117,12 @@ namespace redis {
         // Sends `name` with `args` (each turned into its text form, with no copy for
         // a string already one), and reads the one reply: a string, a long, null,
         // or an Array<any> (nested arrays included); RedisError for a `-ERR ...` one.
+        //
+        // Inside a span of Tracer.global() (an HTTP request a traced server is
+        // answering, say), each command is a client span "redis NAME".
         fn command(name: string, args: Array<any> = new Array<any>()) -> any {
+            let tr = Tracer.global();
+            if (tr.isEnabled() && tr.currentSpan() != null) { return self.traced(tr, name, args); }
             self.io.lock();
             try {
                 Resp.writeCommand(self.conn, name, args);
@@ -125,6 +130,77 @@ namespace redis {
                 return Resp.readReply(self.conn);
             } finally { self.io.unlock(); }
         }
+        private fn traced(tr: Tracer, name: string, args: Array<any>) -> any {
+            let span = self.clientSpan(tr, Str.upper(name));
+            try {
+                self.io.lock();
+                let r: any = null;
+                try {
+                    Resp.writeCommand(self.conn, name, args);
+                    self.track(name);
+                    r = Resp.readReply(self.conn);
+                } finally { self.io.unlock(); }
+                span.end();
+                return r;
+            } catch (e: Exception) {
+                span.recordError(e);
+                span.end();
+                throw e;
+            }
+        }
+        // A client span for an operation on this connection, with the database
+        // attributes OpenTelemetry names.
+        private fn clientSpan(tr: Tracer, operation: string) -> Span {
+            return tr.start("redis " + operation, "client")
+                .setAttribute("db.system.name", "redis")
+                .setAttribute("db.operation.name", operation)
+                .setAttribute("db.namespace", "${self.options.database}")
+                .setAttribute("server.address", self.options.host)
+                .setAttribute("server.port", self.options.port);
+        }
+        // The span for a batch (a pipeline or a transaction) when one should be
+        // recorded, else null.
+        private fn batchSpan(operation: string) -> Span {
+            let tr = Tracer.global();
+            if (!tr.isEnabled() || tr.currentSpan() == null) { return null; }
+            return self.clientSpan(tr, operation);
+        }
+
+        // ── deadlines ─────────────────────────────────────────────────────────────
+        // Runs `body` with every read and write on this connection bounded by
+        // `ctx`'s deadline: a server that does not answer in time ends the wait
+        // with TimeoutError ("deadline exceeded"); a context already ended when
+        // this starts throws its error (CancelledError or TimeoutError) at once. The connection's own timeout comes back
+        // afterwards. A wait cut short leaves a reply unread, so the connection is
+        // closed then (a pool opens a fresh one). For a connection used by one
+        // thread at a time, as a pool lends them.
+        fn within(ctx: Context, body: fn(RedisConnection)) {
+            ctx.check();
+            if (!ctx.hasDeadline()) { body(self); return; }
+            let left = ctx.remainingMs();
+            if (left <= 0) { ctx.check(); }
+            let own = self.options.timeoutMs;
+            self.conn.setTimeoutMs(own > 0 && own < left ? own : (left < 1 ? 1 : left));
+            try {
+                body(self);
+            } catch (e: Exception) {
+                // The socket's wait ran out with the context's (it was set to what
+                // was left), or the context ended some other way meanwhile.
+                let deadline = e is TimeoutError && ctx.remainingMs() <= 50;
+                if (deadline || (ctx.isCancelled() && !(e is CancelledError) && !(e is TimeoutError))) {
+                    self.close();                                // (a reply may be on its way)
+                    if (deadline) { throw new TimeoutError("deadline exceeded"); }
+                    ctx.check();
+                }
+                self.restoreTimeout();
+                throw e;
+            }
+            self.restoreTimeout();
+        }
+        private fn restoreTimeout() {
+            if (self.isOpen()) { self.conn.setTimeoutMs(self.options.timeoutMs); }
+        }
+
         // Notes a command that opens or closes transaction state (whatever its
         // reply: an EXEC that fails still ends the MULTI). Most commands are told
         // apart by their length and first letter, with no upper-casing.
@@ -153,7 +229,13 @@ namespace redis {
             let p = new RedisPipeline(self.conn);
             p.io = self.io;
             f(p);
-            return p.flush();
+            let span = self.batchSpan("PIPELINE");
+            if (span == null) { return p.flush(); }
+            try {
+                let out = p.flush();
+                span.setAttribute("db.operation.batch.size", out.size()).end();
+                return out;
+            } catch (e: Exception) { span.recordError(e); span.end(); throw e; }
         }
 
         // ── transactions (MULTI/EXEC) ─────────────────────────────────────────────
@@ -172,6 +254,17 @@ namespace redis {
         // changed; the first RedisError among them once all are read. For
         // RedisTransaction.exec().
         fn execBatch(batch: StringBuilder, queued: int) -> Array<any> {
+            let span = self.batchSpan("MULTI");
+            if (span == null) { return self.sendBatch(batch, queued); }
+            span.setAttribute("db.operation.batch.size", queued);
+            try {
+                let out = self.sendBatch(batch, queued);
+                if (out == null) { span.setAttribute("db.redis.aborted", true); }
+                span.end();
+                return out;
+            } catch (e: Exception) { span.recordError(e); span.end(); throw e; }
+        }
+        private fn sendBatch(batch: StringBuilder, queued: int) -> Array<any> {
             let failure: RedisError = null;
             let result: any = null;
             self.io.lock();
@@ -196,7 +289,7 @@ namespace redis {
         // changed first (exec() gave null): `attempts` times, then StateError.
         fn transaction(watch: Array<string>, f: fn(RedisTransaction), attempts: int = 3) -> Array<any> {
             for (i in 0..attempts) {
-                if (watch.size() > 0) { self.watch(watch); }
+                if (!watch.isEmpty()) { self.watch(watch); }
                 let tx = self.multi();
                 f(tx);
                 let result = tx.exec();

@@ -268,3 +268,67 @@ test "one connection shared by threads: each command gets its own reply" {
     assertEq(wrong.get(), 0 as long)
     for (t in 0..8) { r.del(["gr:shared:" + str(t)]) }
 }
+
+test "inside a span, commands, pipelines and transactions are client spans" {
+    let r = fresh();
+    let mem = new MemorySpanExporter();
+    let tr = Tracer.global().setExporter(mem);
+    r.set("untraced", "1");                                    // no span is current: nothing recorded
+    tr.span("checkout", fn(s: Span) {
+        r.set("cart", "3");
+        r.get("cart");
+        r.pipeline(fn(p: RedisPipeline) { p.command("INCR", ["n"]); p.command("INCR", ["n"]); });
+        let tx = r.multi();
+        tx.command("INCR", ["n"]);
+        tx.exec();
+        try { r.command("NOSUCHCOMMAND"); } catch (e: RedisError) {}
+    });
+    tr.flush();
+    tr.setExporter(null);
+    let spans = mem.taken();
+    let names = new Array<string>();
+    for (s in spans) { names.push("${s.kind}:${s.name}"); }
+    assertEq(Str.join(names, ","), "client:redis SET,client:redis GET,client:redis PIPELINE,client:redis MULTI,client:redis NOSUCHCOMMAND,internal:checkout");
+    assertEq(spans[0].parentId, spans[5].spanId);
+    assertEq(spans[0].attribute("db.system.name"), "redis");
+    assertEq(spans[0].attribute("db.namespace"), "9");
+    assertEq(spans[2].attribute("db.operation.batch.size"), "2");
+    assertEq(spans[3].attribute("db.operation.batch.size"), "1");
+    assertEq(spans[4].statusCode, 2);
+    r.close();
+}
+
+test "a context's deadline ends a wait for the server" {
+    let r = fresh();
+    let t0 = Time.monotonicMs();
+    let caught = "";
+    try {
+        r.within(Context.withTimeout(150), fn(c: RedisConnection) { c.command("BLPOP", ["nothing-comes", 5]); });
+    } catch (e: TimeoutError) { caught = e.message(); }
+    assertEq(caught, "deadline exceeded");
+    assert(Time.monotonicMs() - t0 < 2000, "it did not wait the 5 seconds");
+    assertEq(r.isOpen(), false);                                 // a reply was still owed: closed
+
+    let s = fresh();
+    s.within(Context.withTimeout(2000), fn(c: RedisConnection) { c.set("k", "v"); });
+    assertEq(s.get("k"), "v");                                   // in time: still open, as before
+    let ended = Context.withCancel();
+    ended.cancel("shutting down");
+    try { s.within(ended, fn(c: RedisConnection) { c.set("k", "w"); }); } catch (e: CancelledError) { caught = e.message(); }
+    assertEq(caught, "shutting down");
+    assertEq(s.get("k"), "v");                                   // nothing was sent
+    s.close();
+}
+
+test "a pool's wait for a connection ends with the context" {
+    let pool = new RedisPool(1, fn() -> RedisConnection { return RedisConnection.open(url()); });
+    let held = pool.acquire();
+    let caught = "";
+    try { pool.with(Context.withTimeout(100), fn(c: RedisConnection) { c.ping(); }); } catch (e: TimeoutError) { caught = e.message(); }
+    assertEq(caught, "deadline exceeded");
+    pool.release(held);
+    let got = "";
+    pool.with(Context.withTimeout(2000), fn(c: RedisConnection) { got = c.ping(); });
+    assertEq(got, "PONG");
+    pool.close();
+}
