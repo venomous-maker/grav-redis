@@ -6,7 +6,8 @@
 //   r.set("name", "Ada")
 //   r.get("name")                              // "Ada"
 //   r.expire("name", 60)
-//   r.command("OBJECT", ["ENCODING", "name"])  // anything not wrapped below
+//   r.del("name", "other")
+//   r.command("OBJECT", "ENCODING", "name")    // anything not wrapped below
 import "std"
 import "std/net"
 import "resp.grav"
@@ -40,7 +41,9 @@ namespace redis {
         private conn: TcpStream
         // One round trip at a time (see the class comment).
         private io: Mutex = new Mutex()
-        private closed: bool = false
+        // The command being sent, kept between commands (under `io`) so that most need no
+        // buffer of their own.
+        private out: StringBuilder = new StringBuilder()
         // Server-side state a pool must clear before lending this connection again:
         // a MULTI opened by a raw command("MULTI"), and keys watch()ed since the
         // last EXEC/DISCARD/UNWATCH.
@@ -54,9 +57,9 @@ namespace redis {
                                     : TcpStream.connect(options.host, options.port, options.connectTimeoutMs);
             if (options.timeoutMs > 0) { self.conn.setTimeoutMs(options.timeoutMs); }
             self.conn.setNoDelay(true);
-            if (options.username != "") { self.command("AUTH", [options.username, options.password]); }
-            else if (options.password != "") { self.command("AUTH", [options.password]); }
-            if (options.database != 0) { self.command("SELECT", [options.database]); }
+            if (options.username != "") { self.command("AUTH", options.username, options.password); }
+            else if (options.password != "") { self.command("AUTH", options.password); }
+            if (options.database != 0) { self.command("SELECT", options.database); }
         }
         destructor() { self.close(); }
 
@@ -109,8 +112,10 @@ namespace redis {
             return o;
         }
 
-        fn close() { if (!self.closed) { self.closed = true; self.conn.close(); } }
-        fn isOpen() -> bool { return !self.closed && !self.conn.isClosed(); }
+        // Closes it, from any thread: one waiting for a reply, or in subscribe(), gets a
+        // NetError.
+        fn close() { if (self.conn != null) { self.conn.close(); } }
+        fn isOpen() -> bool { return !self.conn.isClosed(); }
         fn driver() -> string { return "redis"; }
 
         // ── the raw command (everything else is built on this) ──────────────────
@@ -121,25 +126,58 @@ namespace redis {
         // Inside a span of Tracer.global() (an HTTP request a traced server is
         // answering, say), each command is a client span "redis NAME".
         fn command(name: string, args: Array<any> = new Array<any>()) -> any {
-            let tr = Tracer.global();
-            if (tr.isEnabled() && tr.currentSpan() != null) { return self.traced(tr, name, args); }
             self.io.lock();
             try {
-                Resp.writeCommand(self.conn, name, args);
-                self.track(name);
-                return Resp.readReply(self.conn);
+                Resp.header(self.out, name, args.size());
+                for (a in args) { Resp.writeBulk(self.out, Resp.text(a)); }
+                return self.exchange(name);
             } finally { self.io.unlock(); }
         }
-        private fn traced(tr: Tracer, name: string, args: Array<any>) -> any {
+        // The same with the arguments one by one: command("OBJECT", "ENCODING", key). An
+        // Array<any> may be spread into it (...args) or given as it is.
+        fn command(name: string, ...args: any) -> any {
+            Resp.checkArgs(name, ...args);
+            self.io.lock();
+            try {
+                Resp.header(self.out, name, args.length);
+                for (a in args) { Resp.writeBulk(self.out, Resp.text(a)); }
+                return self.exchange(name);
+            } finally { self.io.unlock(); }
+        }
+        // `name`, then `key` (null: none), then `items`.
+        private fn send(name: string, key: string?, ...items: string) -> any {
+            self.io.lock();
+            try {
+                Resp.header(self.out, name, items.length + (key == null ? 0 : 1));
+                if (key != null) { Resp.writeBulk(self.out, key); }
+                for (x in items) { Resp.writeBulk(self.out, x); }
+                return self.exchange(name);
+            } finally { self.io.unlock(); }
+        }
+        // `name key items...`, for items of any kind.
+        private fn sendTo(name: string, key: string, ...items: any) -> any {
+            self.io.lock();
+            try {
+                Resp.header(self.out, name, items.length + 1);
+                Resp.writeBulk(self.out, key);
+                for (x in items) { Resp.writeBulk(self.out, Resp.text(x)); }
+                return self.exchange(name);
+            } finally { self.io.unlock(); }
+        }
+        // Sends the command in `out` and reads its reply (under `io`).
+        private fn exchange(name: string) -> any {
+            let tr = Tracer.global();
+            if (tr.isEnabled() && tr.currentSpan() != null) { return self.traced(tr, name); }
+            self.flushOut();
+            self.track(name);
+            return Resp.readReply(self.conn);
+        }
+        private fn traced(tr: Tracer, name: string) -> any {
             let span = self.clientSpan(tr, Str.upper(name));
             try {
-                self.io.lock();
-                let r: any = null;
-                try {
-                    Resp.writeCommand(self.conn, name, args);
-                    self.track(name);
-                    r = Resp.readReply(self.conn);
-                } finally { self.io.unlock(); }
+                self.flushOut();
+                self.track(name);
+                let r = Resp.readReply(self.conn);
                 span.end();
                 return r;
             } catch (e: Exception) {
@@ -147,6 +185,11 @@ namespace redis {
                 span.end();
                 throw e;
             }
+        }
+        private fn flushOut() {
+            let text = self.out.toString();
+            if (text.length > 65536) { self.out = new StringBuilder(); }     // (one large value should not stay)
+            self.conn.write(text);
         }
         // A client span for an operation on this connection, with the database
         // attributes OpenTelemetry names.
@@ -246,7 +289,8 @@ namespace redis {
         // command — so a command the server rejects surfaces at exec(), and
         // commands sent on the connection itself meanwhile run outside the
         // transaction.
-        fn watch(keys: Array<string>) { let a = new Array<any>(); for (k in keys) { a.push(k); } self.command("WATCH", a); }
+        fn watch(keys: Array<string>) { self.send("WATCH", null, ...keys); }
+        fn watch(...keys: string) { self.send("WATCH", null, ...keys); }
         fn unwatch() { self.command("UNWATCH"); }
         fn multi() -> RedisTransaction { return new RedisTransaction(self); }
         // Sends a transaction's batch (MULTI, its `queued` commands, EXEC) in one
@@ -300,15 +344,13 @@ namespace redis {
 
         // ── pub/sub ───────────────────────────────────────────────────────────────
         // The number of subscribers that received it.
-        fn publish(channel: string, message: string) -> long { return RedisConnection.toLong(self.command("PUBLISH", [channel, message]), 0); }
+        fn publish(channel: string, message: string) -> long { return RedisConnection.toLong(self.command("PUBLISH", channel, message), 0); }
         // Subscribes to `channels` and calls `onMessage(channel, payload)` for each
         // one published, forever (until unsubscribed from elsewhere, or the
         // connection closes) — this call does not return. Give this connection to
         // nothing else: while subscribed, it can only read pub/sub frames.
         fn subscribe(channels: Array<string>, onMessage: fn(string, string)) {
-            let cmd = new Array<any>();
-            for (c in channels) { cmd.push(c); }
-            self.command("SUBSCRIBE", cmd);                      // reads the first channel's own confirmation
+            self.send("SUBSCRIBE", null, ...channels);                      // reads the first channel's own confirmation
             for (i in 1..channels.size()) { Resp.readReply(self.conn); }   // the rest of them
             while (true) {
                 let frame = Resp.readReply(self.conn) as Array<any>;
@@ -317,9 +359,7 @@ namespace redis {
         }
         // Subscribes to channels matching `patterns` (glob-style: "news.*").
         fn psubscribe(patterns: Array<string>, onMessage: fn(string, string, string)) {
-            let cmd = new Array<any>();
-            for (p in patterns) { cmd.push(p); }
-            self.command("PSUBSCRIBE", cmd);                     // reads the first pattern's own confirmation
+            self.send("PSUBSCRIBE", null, ...patterns);                     // reads the first pattern's own confirmation
             for (i in 1..patterns.size()) { Resp.readReply(self.conn); }   // the rest of them
             while (true) {
                 let frame = Resp.readReply(self.conn) as Array<any>;
@@ -345,45 +385,52 @@ namespace redis {
             return self.command("EVALSHA", a);
         }
         // Loads a script once; its SHA1, to run with evalSha (avoids resending it).
-        fn scriptLoad(script: string) -> string { return "${self.command("SCRIPT", ["LOAD", script])}"; }
+        fn scriptLoad(script: string) -> string { return "${self.command("SCRIPT", "LOAD", script)}"; }
 
         // ── generic ───────────────────────────────────────────────────────────────
         fn ping() -> string { return "${self.command("PING")}"; }
-        fn echo(message: string) -> string { return "${self.command("ECHO", [message])}"; }
-        fn select(db: int) { self.command("SELECT", [db]); }
+        fn echo(message: string) -> string { return "${self.command("ECHO", message)}"; }
+        fn select(db: int) { self.command("SELECT", db); }
         fn dbSize() -> long { return RedisConnection.toLong(self.command("DBSIZE"), 0); }
         // Deletes every key of the current database. Of every database: flushAll().
         fn flushDb() { self.command("FLUSHDB"); }
         fn flushAll() { self.command("FLUSHALL"); }
 
         // ── keys ──────────────────────────────────────────────────────────────────
-        fn del(keys: Array<string>) -> long { let a = new Array<any>(); for (k in keys) { a.push(k); } return RedisConnection.toLong(self.command("DEL", a), 0); }
-        fn del(key: string) -> long { let a = new Array<string>(); a.push(key); return self.del(a); }
-        fn exists(keys: Array<string>) -> long { let a = new Array<any>(); for (k in keys) { a.push(k); } return RedisConnection.toLong(self.command("EXISTS", a), 0); }
-        fn exists(key: string) -> bool { return self.exists1(key) > 0; }
-        private fn exists1(key: string) -> long { let a = new Array<string>(); a.push(key); return self.exists(a); }
-        fn expire(key: string, seconds: long) -> bool { return self.command("EXPIRE", [key, seconds]) == 1; }
-        fn pExpire(key: string, millis: long) -> bool { return self.command("PEXPIRE", [key, millis]) == 1; }
-        fn expireAt(key: string, unixSeconds: long) -> bool { return self.command("EXPIREAT", [key, unixSeconds]) == 1; }
-        fn persist(key: string) -> bool { return self.command("PERSIST", [key]) == 1; }
+        // How many of the keys there were: del("a"), del("a", "b"), del(...keys).
+        fn del(...keys: string) -> long { return RedisConnection.toLong(self.send("DEL", null, ...keys), 0); }
+        fn del(keys: Array<string>) -> long { return RedisConnection.toLong(self.send("DEL", null, ...keys), 0); }
+        fn exists(key: string) -> bool { return self.command("EXISTS", key) == 1; }
+        // How many of several keys exist (a key given twice counts twice).
+        fn exists(keys: Array<string>) -> long { return RedisConnection.toLong(self.send("EXISTS", null, ...keys), 0); }
+        fn exists(first: string, second: string, ...more: string) -> long {
+            let keys = new Array<string>();
+            keys.push(first); keys.push(second);
+            for (k in more) { keys.push(k); }
+            return self.exists(keys);
+        }
+        fn expire(key: string, seconds: long) -> bool { return self.command("EXPIRE", key, seconds) == 1; }
+        fn pExpire(key: string, millis: long) -> bool { return self.command("PEXPIRE", key, millis) == 1; }
+        fn expireAt(key: string, unixSeconds: long) -> bool { return self.command("EXPIREAT", key, unixSeconds) == 1; }
+        fn persist(key: string) -> bool { return self.command("PERSIST", key) == 1; }
         // Seconds left, -1 for no expiry, -2 for no such key.
-        fn ttl(key: string) -> long { return RedisConnection.toLong(self.command("TTL", [key]), -2); }
-        fn pTtl(key: string) -> long { return RedisConnection.toLong(self.command("PTTL", [key]), -2); }
+        fn ttl(key: string) -> long { return RedisConnection.toLong(self.command("TTL", key), -2); }
+        fn pTtl(key: string) -> long { return RedisConnection.toLong(self.command("PTTL", key), -2); }
         // "string", "list", "set", "zset", "hash", "stream" or "none" (no such key).
-        fn keyType(key: string) -> string { return "${self.command("TYPE", [key])}"; }
-        fn keys(pattern: string) -> Array<string> { return RedisConnection.strings(self.command("KEYS", [pattern]) as Array<any>); }
+        fn keyType(key: string) -> string { return "${self.command("TYPE", key)}"; }
+        fn keys(pattern: string) -> Array<string> { return RedisConnection.strings(self.command("KEYS", pattern) as Array<any>); }
         // One step of a KEYS scan that does not block the server: the next cursor
         // (0 when done) and this step's keys; start with cursor 0.
         fn scan(cursor: long, pattern: string = "*", count: int = 100) -> Pair<long, Array<string>> {
-            let r = self.command("SCAN", [cursor, "MATCH", pattern, "COUNT", count]) as Array<any>;
+            let r = self.command("SCAN", cursor, "MATCH", pattern, "COUNT", count) as Array<any>;
             return new Pair<long, Array<string>>(RedisConnection.toLong(r[0], 0), RedisConnection.strings(r[1] as Array<any>));
         }
         // Every key matching `pattern`, SCAN by SCAN (`count` a step) without blocking
         // the server, as a loop asks for them: `for (k in r.scanAll("user:*"))`. A key
         // may come twice, as with SCAN itself.
         fn scanAll(pattern: string = "*", count: int = 100) -> KeyScan { return new KeyScan(self, pattern, count); }
-        fn rename(key: string, newKey: string) { self.command("RENAME", [key, newKey]); }
-        fn renameNx(key: string, newKey: string) -> bool { return self.command("RENAMENX", [key, newKey]) == 1; }
+        fn rename(key: string, newKey: string) { self.command("RENAME", key, newKey); }
+        fn renameNx(key: string, newKey: string) -> bool { return self.command("RENAMENX", key, newKey) == 1; }
         fn randomKey() -> string { return RedisConnection.orEmpty(self.command("RANDOMKEY")); }
         fn copy(source: string, destination: string, replace: bool = false) -> bool {
             let a = new Array<any>(); a.push(source); a.push(destination);
@@ -392,7 +439,7 @@ namespace redis {
         }
 
         // ── strings ───────────────────────────────────────────────────────────────
-        fn get(key: string) -> string? { return RedisConnection.orNull(self.command("GET", [key])); }
+        fn get(key: string) -> string? { return RedisConnection.orNull(self.command("GET", key)); }
         // Sets it; with a TTL (ex: seconds, px: milliseconds, 0 for none), and
         // nx/xx (only if it does not/does exist); false when nx/xx stopped it.
         fn set(key: string, value: any, ex: long = 0, px: long = 0, nx: bool = false, xx: bool = false) -> bool {
@@ -403,84 +450,75 @@ namespace redis {
             if (xx) { a.push("XX"); }
             return self.command("SET", a) != null;
         }
-        fn setEx(key: string, seconds: long, value: any) { self.command("SETEX", [key, seconds, value]); }
-        fn pSetEx(key: string, millis: long, value: any) { self.command("PSETEX", [key, millis, value]); }
-        fn setNx(key: string, value: any) -> bool { return self.command("SETNX", [key, value]) == 1; }
+        fn setEx(key: string, seconds: long, value: any) { self.command("SETEX", key, seconds, value); }
+        fn pSetEx(key: string, millis: long, value: any) { self.command("PSETEX", key, millis, value); }
+        fn setNx(key: string, value: any) -> bool { return self.command("SETNX", key, value) == 1; }
         // The old value (null if none), after setting the new one.
-        fn getSet(key: string, value: any) -> string? { return RedisConnection.orNull(self.command("GETSET", [key, value])); }
+        fn getSet(key: string, value: any) -> string? { return RedisConnection.orNull(self.command("GETSET", key, value)); }
         // GETDEL: the value, removing the key.
-        fn getDel(key: string) -> string? { return RedisConnection.orNull(self.command("GETDEL", [key])); }
-        fn append(key: string, value: string) -> long { return RedisConnection.toLong(self.command("APPEND", [key, value]), 0); }
-        fn strLen(key: string) -> long { return RedisConnection.toLong(self.command("STRLEN", [key]), 0); }
-        fn incr(key: string) -> long { return RedisConnection.toLong(self.command("INCR", [key]), 0); }
-        fn decr(key: string) -> long { return RedisConnection.toLong(self.command("DECR", [key]), 0); }
-        fn incrBy(key: string, by: long) -> long { return RedisConnection.toLong(self.command("INCRBY", [key, by]), 0); }
-        fn decrBy(key: string, by: long) -> long { return RedisConnection.toLong(self.command("DECRBY", [key, by]), 0); }
-        fn incrByFloat(key: string, by: double) -> double { return Format.toFloatOr("${self.command("INCRBYFLOAT", [key, by])}", 0.0); }
+        fn getDel(key: string) -> string? { return RedisConnection.orNull(self.command("GETDEL", key)); }
+        fn append(key: string, value: string) -> long { return RedisConnection.toLong(self.command("APPEND", key, value), 0); }
+        fn strLen(key: string) -> long { return RedisConnection.toLong(self.command("STRLEN", key), 0); }
+        fn incr(key: string) -> long { return RedisConnection.toLong(self.command("INCR", key), 0); }
+        fn decr(key: string) -> long { return RedisConnection.toLong(self.command("DECR", key), 0); }
+        fn incrBy(key: string, by: long) -> long { return RedisConnection.toLong(self.command("INCRBY", key, by), 0); }
+        fn decrBy(key: string, by: long) -> long { return RedisConnection.toLong(self.command("DECRBY", key, by), 0); }
+        fn incrByFloat(key: string, by: double) -> double { return Format.toFloatOr("${self.command("INCRBYFLOAT", key, by)}", 0.0); }
         // The matching keys' values, in order; a missing key's slot is null.
-        fn mGet(keys: Array<string>) -> Array<string?> {
-            let a = new Array<any>(); for (k in keys) { a.push(k); }
-            let r = self.command("MGET", a) as Array<any>;
-            let out = new Array<string?>();
-            for (x in r) { out.push(x == null ? null : "${x}"); }
-            return out;
-        }
+        fn mGet(keys: Array<string>) -> Array<string?> { return RedisConnection.stringsOrNull(self.send("MGET", null, ...keys) as Array<any>); }
+        fn mGet(...keys: string) -> Array<string?> { return RedisConnection.stringsOrNull(self.send("MGET", null, ...keys) as Array<any>); }
         fn mSet(values: HashMap<string, any>) {
             let a = new Array<any>();
             for ((k, v) in values) { a.push(k); a.push(v); }
             self.command("MSET", a);
         }
-        fn setBit(key: string, offset: long, value: int) -> long { return RedisConnection.toLong(self.command("SETBIT", [key, offset, value]), 0); }
-        fn getBit(key: string, offset: long) -> long { return RedisConnection.toLong(self.command("GETBIT", [key, offset]), 0); }
-        fn bitCount(key: string) -> long { return RedisConnection.toLong(self.command("BITCOUNT", [key]), 0); }
+        fn setBit(key: string, offset: long, value: int) -> long { return RedisConnection.toLong(self.command("SETBIT", key, offset, value), 0); }
+        fn getBit(key: string, offset: long) -> long { return RedisConnection.toLong(self.command("GETBIT", key, offset), 0); }
+        fn bitCount(key: string) -> long { return RedisConnection.toLong(self.command("BITCOUNT", key), 0); }
 
         // ── hashes ────────────────────────────────────────────────────────────────
-        fn hGet(key: string, field: string) -> string? { return RedisConnection.orNull(self.command("HGET", [key, field])); }
-        fn hSet(key: string, field: string, value: any) -> long { return RedisConnection.toLong(self.command("HSET", [key, field, value]), 0); }
+        fn hGet(key: string, field: string) -> string? { return RedisConnection.orNull(self.command("HGET", key, field)); }
+        fn hSet(key: string, field: string, value: any) -> long { return RedisConnection.toLong(self.command("HSET", key, field, value), 0); }
         fn hSet(key: string, values: HashMap<string, any>) -> long {
             let a = new Array<any>(); a.push(key);
             for ((k, v) in values) { a.push(k); a.push(v); }
             return RedisConnection.toLong(self.command("HSET", a), 0);
         }
-        fn hSetNx(key: string, field: string, value: any) -> bool { return self.command("HSETNX", [key, field, value]) == 1; }
-        fn hDel(key: string, fields: Array<string>) -> long { let a = new Array<any>(); a.push(key); for (f in fields) { a.push(f); } return RedisConnection.toLong(self.command("HDEL", a), 0); }
-        fn hExists(key: string, field: string) -> bool { return self.command("HEXISTS", [key, field]) == 1; }
+        fn hSetNx(key: string, field: string, value: any) -> bool { return self.command("HSETNX", key, field, value) == 1; }
+        fn hDel(key: string, fields: Array<string>) -> long { return RedisConnection.toLong(self.send("HDEL", key, ...fields), 0); }
+        fn hDel(key: string, ...fields: string) -> long { return RedisConnection.toLong(self.send("HDEL", key, ...fields), 0); }
+        fn hExists(key: string, field: string) -> bool { return self.command("HEXISTS", key, field) == 1; }
         fn hGetAll(key: string) -> HashMap<string, string> {
-            let r = self.command("HGETALL", [key]) as Array<any>;
+            let r = self.command("HGETALL", key) as Array<any>;
             let out = new HashMap<string, string>();
             for (i in 0..(r.size() / 2)) { out.put("${r[i * 2]}", "${r[i * 2 + 1]}"); }
             return out;
         }
-        fn hKeys(key: string) -> Array<string> { return RedisConnection.strings(self.command("HKEYS", [key]) as Array<any>); }
-        fn hVals(key: string) -> Array<string> { return RedisConnection.strings(self.command("HVALS", [key]) as Array<any>); }
-        fn hLen(key: string) -> long { return RedisConnection.toLong(self.command("HLEN", [key]), 0); }
-        fn hIncrBy(key: string, field: string, by: long) -> long { return RedisConnection.toLong(self.command("HINCRBY", [key, field, by]), 0); }
-        fn hIncrByFloat(key: string, field: string, by: double) -> double { return Format.toFloatOr("${self.command("HINCRBYFLOAT", [key, field, by])}", 0.0); }
+        fn hKeys(key: string) -> Array<string> { return RedisConnection.strings(self.command("HKEYS", key) as Array<any>); }
+        fn hVals(key: string) -> Array<string> { return RedisConnection.strings(self.command("HVALS", key) as Array<any>); }
+        fn hLen(key: string) -> long { return RedisConnection.toLong(self.command("HLEN", key), 0); }
+        fn hIncrBy(key: string, field: string, by: long) -> long { return RedisConnection.toLong(self.command("HINCRBY", key, field, by), 0); }
+        fn hIncrByFloat(key: string, field: string, by: double) -> double { return Format.toFloatOr("${self.command("HINCRBYFLOAT", key, field, by)}", 0.0); }
         // The matching fields' values, in order; a missing field's slot is null.
-        fn hMGet(key: string, fields: Array<string>) -> Array<string?> {
-            let a = new Array<any>(); a.push(key); for (f in fields) { a.push(f); }
-            let r = self.command("HMGET", a) as Array<any>;
-            let out = new Array<string?>();
-            for (x in r) { out.push(x == null ? null : "${x}"); }
-            return out;
-        }
+        fn hMGet(key: string, fields: Array<string>) -> Array<string?> { return RedisConnection.stringsOrNull(self.send("HMGET", key, ...fields) as Array<any>); }
+        fn hMGet(key: string, ...fields: string) -> Array<string?> { return RedisConnection.stringsOrNull(self.send("HMGET", key, ...fields) as Array<any>); }
 
         // ── lists ─────────────────────────────────────────────────────────────────
-        fn lPush(key: string, values: Array<any>) -> long { let a = new Array<any>(); a.push(key); for (v in values) { a.push(v); } return RedisConnection.toLong(self.command("LPUSH", a), 0); }
-        fn lPush(key: string, value: any) -> long { let a = new Array<any>(); a.push(value); return self.lPush(key, a); }
-        fn rPush(key: string, values: Array<any>) -> long { let a = new Array<any>(); a.push(key); for (v in values) { a.push(v); } return RedisConnection.toLong(self.command("RPUSH", a), 0); }
-        fn rPush(key: string, value: any) -> long { let a = new Array<any>(); a.push(value); return self.rPush(key, a); }
-        fn lPop(key: string) -> string? { return RedisConnection.orNull(self.command("LPOP", [key])); }
-        fn rPop(key: string) -> string? { return RedisConnection.orNull(self.command("RPOP", [key])); }
-        fn lRange(key: string, start: long, stop: long) -> Array<string> { return RedisConnection.strings(self.command("LRANGE", [key, start, stop]) as Array<any>); }
-        fn lLen(key: string) -> long { return RedisConnection.toLong(self.command("LLEN", [key]), 0); }
-        fn lIndex(key: string, index: long) -> string? { return RedisConnection.orNull(self.command("LINDEX", [key, index])); }
-        fn lSet(key: string, index: long, value: any) { self.command("LSET", [key, index, value]); }
-        fn lRem(key: string, count: long, value: any) -> long { return RedisConnection.toLong(self.command("LREM", [key, count, value]), 0); }
-        fn lTrim(key: string, start: long, stop: long) { self.command("LTRIM", [key, start, stop]); }
-        fn lInsertBefore(key: string, pivot: any, value: any) -> long { return RedisConnection.toLong(self.command("LINSERT", [key, "BEFORE", pivot, value]), 0); }
-        fn lInsertAfter(key: string, pivot: any, value: any) -> long { return RedisConnection.toLong(self.command("LINSERT", [key, "AFTER", pivot, value]), 0); }
-        fn rPopLPush(source: string, destination: string) -> string? { return RedisConnection.orNull(self.command("RPOPLPUSH", [source, destination])); }
+        fn lPush(key: string, values: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("LPUSH", key, ...values), 0); }
+        fn lPush(key: string, ...values: any) -> long { return RedisConnection.toLong(self.sendTo("LPUSH", key, ...values), 0); }
+        fn rPush(key: string, values: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("RPUSH", key, ...values), 0); }
+        fn rPush(key: string, ...values: any) -> long { return RedisConnection.toLong(self.sendTo("RPUSH", key, ...values), 0); }
+        fn lPop(key: string) -> string? { return RedisConnection.orNull(self.command("LPOP", key)); }
+        fn rPop(key: string) -> string? { return RedisConnection.orNull(self.command("RPOP", key)); }
+        fn lRange(key: string, start: long, stop: long) -> Array<string> { return RedisConnection.strings(self.command("LRANGE", key, start, stop) as Array<any>); }
+        fn lLen(key: string) -> long { return RedisConnection.toLong(self.command("LLEN", key), 0); }
+        fn lIndex(key: string, index: long) -> string? { return RedisConnection.orNull(self.command("LINDEX", key, index)); }
+        fn lSet(key: string, index: long, value: any) { self.command("LSET", key, index, value); }
+        fn lRem(key: string, count: long, value: any) -> long { return RedisConnection.toLong(self.command("LREM", key, count, value), 0); }
+        fn lTrim(key: string, start: long, stop: long) { self.command("LTRIM", key, start, stop); }
+        fn lInsertBefore(key: string, pivot: any, value: any) -> long { return RedisConnection.toLong(self.command("LINSERT", key, "BEFORE", pivot, value), 0); }
+        fn lInsertAfter(key: string, pivot: any, value: any) -> long { return RedisConnection.toLong(self.command("LINSERT", key, "AFTER", pivot, value), 0); }
+        fn rPopLPush(source: string, destination: string) -> string? { return RedisConnection.orNull(self.command("RPOPLPUSH", source, destination)); }
         // Waits up to `timeoutSeconds` (0: forever) for an item; [key, value], or null.
         fn blPop(keys: Array<string>, timeoutSeconds: long) -> Array<string> {
             let a = new Array<any>(); for (k in keys) { a.push(k); } a.push(timeoutSeconds);
@@ -494,46 +532,65 @@ namespace redis {
         }
 
         // ── sets ──────────────────────────────────────────────────────────────────
-        fn sAdd(key: string, members: Array<any>) -> long { let a = new Array<any>(); a.push(key); for (m in members) { a.push(m); } return RedisConnection.toLong(self.command("SADD", a), 0); }
-        fn sAdd(key: string, member: any) -> long { let a = new Array<any>(); a.push(member); return self.sAdd(key, a); }
-        fn sRem(key: string, members: Array<any>) -> long { let a = new Array<any>(); a.push(key); for (m in members) { a.push(m); } return RedisConnection.toLong(self.command("SREM", a), 0); }
-        fn sMembers(key: string) -> Array<string> { return RedisConnection.strings(self.command("SMEMBERS", [key]) as Array<any>); }
-        fn sIsMember(key: string, member: any) -> bool { return self.command("SISMEMBER", [key, member]) == 1; }
-        fn sCard(key: string) -> long { return RedisConnection.toLong(self.command("SCARD", [key]), 0); }
-        fn sPop(key: string) -> string? { return RedisConnection.orNull(self.command("SPOP", [key])); }
-        fn sRandMember(key: string) -> string? { return RedisConnection.orNull(self.command("SRANDMEMBER", [key])); }
-        fn sUnion(keys: Array<string>) -> Array<string> { let a = new Array<any>(); for (k in keys) { a.push(k); } return RedisConnection.strings(self.command("SUNION", a) as Array<any>); }
-        fn sInter(keys: Array<string>) -> Array<string> { let a = new Array<any>(); for (k in keys) { a.push(k); } return RedisConnection.strings(self.command("SINTER", a) as Array<any>); }
-        fn sDiff(keys: Array<string>) -> Array<string> { let a = new Array<any>(); for (k in keys) { a.push(k); } return RedisConnection.strings(self.command("SDIFF", a) as Array<any>); }
-        fn sMove(source: string, destination: string, member: any) -> bool { return self.command("SMOVE", [source, destination, member]) == 1; }
+        fn sAdd(key: string, members: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("SADD", key, ...members), 0); }
+        fn sAdd(key: string, ...members: any) -> long { return RedisConnection.toLong(self.sendTo("SADD", key, ...members), 0); }
+        fn sRem(key: string, members: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("SREM", key, ...members), 0); }
+        fn sRem(key: string, ...members: any) -> long {
+            Resp.checkArgs("SREM", ...members);
+            return RedisConnection.toLong(self.sendTo("SREM", key, ...members), 0);
+        }
+        fn sMembers(key: string) -> Array<string> { return RedisConnection.strings(self.command("SMEMBERS", key) as Array<any>); }
+        fn sIsMember(key: string, member: any) -> bool { return self.command("SISMEMBER", key, member) == 1; }
+        fn sCard(key: string) -> long { return RedisConnection.toLong(self.command("SCARD", key), 0); }
+        fn sPop(key: string) -> string? { return RedisConnection.orNull(self.command("SPOP", key)); }
+        fn sRandMember(key: string) -> string? { return RedisConnection.orNull(self.command("SRANDMEMBER", key)); }
+        fn sUnion(keys: Array<string>) -> Array<string> { return RedisConnection.strings(self.send("SUNION", null, ...keys) as Array<any>); }
+        fn sUnion(...keys: string) -> Array<string> { return RedisConnection.strings(self.send("SUNION", null, ...keys) as Array<any>); }
+        fn sInter(keys: Array<string>) -> Array<string> { return RedisConnection.strings(self.send("SINTER", null, ...keys) as Array<any>); }
+        fn sInter(...keys: string) -> Array<string> { return RedisConnection.strings(self.send("SINTER", null, ...keys) as Array<any>); }
+        fn sDiff(keys: Array<string>) -> Array<string> { return RedisConnection.strings(self.send("SDIFF", null, ...keys) as Array<any>); }
+        fn sDiff(...keys: string) -> Array<string> { return RedisConnection.strings(self.send("SDIFF", null, ...keys) as Array<any>); }
+        fn sMove(source: string, destination: string, member: any) -> bool { return self.command("SMOVE", source, destination, member) == 1; }
 
         // ── sorted sets ───────────────────────────────────────────────────────────
-        fn zAdd(key: string, score: double, member: any) -> long { return RedisConnection.toLong(self.command("ZADD", [key, score, member]), 0); }
+        fn zAdd(key: string, score: double, member: any) -> long { return RedisConnection.toLong(self.command("ZADD", key, score, member), 0); }
         fn zAdd(key: string, scored: HashMap<string, double>) -> long {
             let a = new Array<any>(); a.push(key);
             for ((m, score) in scored) { a.push(score); a.push(m); }
             return RedisConnection.toLong(self.command("ZADD", a), 0);
         }
-        fn zRem(key: string, members: Array<any>) -> long { let a = new Array<any>(); a.push(key); for (m in members) { a.push(m); } return RedisConnection.toLong(self.command("ZREM", a), 0); }
-        fn zScore(key: string, member: any) -> double { let r = self.command("ZSCORE", [key, member]); return r == null ? 0.0 : Format.toFloatOr("${r}", 0.0); }
-        fn zIncrBy(key: string, by: double, member: any) -> double { return Format.toFloatOr("${self.command("ZINCRBY", [key, by, member])}", 0.0); }
-        fn zCard(key: string) -> long { return RedisConnection.toLong(self.command("ZCARD", [key]), 0); }
-        fn zCount(key: string, min: double, max: double) -> long { return RedisConnection.toLong(self.command("ZCOUNT", [key, min, max]), 0); }
-        fn zRank(key: string, member: any) -> long { let r = self.command("ZRANK", [key, member]); return RedisConnection.toLong(r, -1); }
-        fn zRevRank(key: string, member: any) -> long { let r = self.command("ZREVRANK", [key, member]); return RedisConnection.toLong(r, -1); }
-        fn zRange(key: string, start: long, stop: long) -> Array<string> { return RedisConnection.strings(self.command("ZRANGE", [key, start, stop]) as Array<any>); }
-        fn zRevRange(key: string, start: long, stop: long) -> Array<string> { return RedisConnection.strings(self.command("ZREVRANGE", [key, start, stop]) as Array<any>); }
-        fn zRangeByScore(key: string, min: double, max: double) -> Array<string> { return RedisConnection.strings(self.command("ZRANGEBYSCORE", [key, min, max]) as Array<any>); }
-        fn zRemRangeByRank(key: string, start: long, stop: long) -> long { return RedisConnection.toLong(self.command("ZREMRANGEBYRANK", [key, start, stop]), 0); }
-        fn zRemRangeByScore(key: string, min: double, max: double) -> long { return RedisConnection.toLong(self.command("ZREMRANGEBYSCORE", [key, min, max]), 0); }
-        fn zPopMin(key: string) -> Array<string> { return RedisConnection.strings(self.command("ZPOPMIN", [key]) as Array<any>); }
-        fn zPopMax(key: string) -> Array<string> { return RedisConnection.strings(self.command("ZPOPMAX", [key]) as Array<any>); }
+        fn zRem(key: string, members: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("ZREM", key, ...members), 0); }
+        fn zRem(key: string, ...members: any) -> long {
+            Resp.checkArgs("ZREM", ...members);
+            return RedisConnection.toLong(self.sendTo("ZREM", key, ...members), 0);
+        }
+        fn zScore(key: string, member: any) -> double { let r = self.command("ZSCORE", key, member); return r == null ? 0.0 : Format.toFloatOr("${r}", 0.0); }
+        fn zIncrBy(key: string, by: double, member: any) -> double { return Format.toFloatOr("${self.command("ZINCRBY", key, by, member)}", 0.0); }
+        fn zCard(key: string) -> long { return RedisConnection.toLong(self.command("ZCARD", key), 0); }
+        fn zCount(key: string, min: double, max: double) -> long { return RedisConnection.toLong(self.command("ZCOUNT", key, min, max), 0); }
+        fn zRank(key: string, member: any) -> long { let r = self.command("ZRANK", key, member); return RedisConnection.toLong(r, -1); }
+        fn zRevRank(key: string, member: any) -> long { let r = self.command("ZREVRANK", key, member); return RedisConnection.toLong(r, -1); }
+        fn zRange(key: string, start: long, stop: long) -> Array<string> { return RedisConnection.strings(self.command("ZRANGE", key, start, stop) as Array<any>); }
+        fn zRevRange(key: string, start: long, stop: long) -> Array<string> { return RedisConnection.strings(self.command("ZREVRANGE", key, start, stop) as Array<any>); }
+        fn zRangeByScore(key: string, min: double, max: double) -> Array<string> { return RedisConnection.strings(self.command("ZRANGEBYSCORE", key, min, max) as Array<any>); }
+        fn zRemRangeByRank(key: string, start: long, stop: long) -> long { return RedisConnection.toLong(self.command("ZREMRANGEBYRANK", key, start, stop), 0); }
+        fn zRemRangeByScore(key: string, min: double, max: double) -> long { return RedisConnection.toLong(self.command("ZREMRANGEBYSCORE", key, min, max), 0); }
+        fn zPopMin(key: string) -> Array<string> { return RedisConnection.strings(self.command("ZPOPMIN", key) as Array<any>); }
+        fn zPopMax(key: string) -> Array<string> { return RedisConnection.strings(self.command("ZPOPMAX", key) as Array<any>); }
 
         // Redis never puts a nil inside one of these replies (a collection's own
         // members, as opposed to a single value that can be "no such key").
         private static fn strings(r: Array<any>) -> Array<string> {
             let out = new Array<string>();
-            for (x in r) { out.push("${x}"); }
+            out.reserve(r.size());
+            for (x in r) { out.push(Resp.string(x)); }
+            return out;
+        }
+        // The same where a missing key's or field's slot is null.
+        private static fn stringsOrNull(r: Array<any>) -> Array<string?> {
+            let out = new Array<string?>();
+            out.reserve(r.size());
+            for (x in r) { out.push(x == null ? null : Resp.string(x)); }
             return out;
         }
         // An integer reply as it came (a long already), or a numeric one sent as
@@ -542,8 +599,8 @@ namespace redis {
             if (r is long) { return r as long; }
             return r == null ? otherwise : Integer.parseOr("${r}", otherwise);
         }
-        private static fn orNull(r: any) -> string? { return r == null ? null : "${r}"; }
-        private static fn orEmpty(r: any) -> string { return r == null ? "" : "${r}"; }
+        private static fn orNull(r: any) -> string? { return r == null ? null : Resp.string(r); }
+        private static fn orEmpty(r: any) -> string { return r == null ? "" : Resp.string(r); }
     }
 
     // Commands queued by pipeline(): every reply comes back together, in order,
@@ -559,6 +616,12 @@ namespace redis {
         constructor(conn: TcpStream) { self.conn = conn; self.buf = new StringBuilder(); }
         fn command(name: string, args: Array<any> = new Array<any>()) -> RedisPipeline {
             Resp.encodeCommand(self.buf, name, args);
+            self.n += 1;
+            return self;
+        }
+        // The same with the arguments one by one: p.command("SET", key, value).
+        fn command(name: string, ...args: any) -> RedisPipeline {
+            Resp.encode(self.buf, name, ...args);
             self.n += 1;
             return self;
         }
@@ -598,6 +661,13 @@ namespace redis {
         fn command(name: string, args: Array<any> = new Array<any>()) -> RedisTransaction {
             if (self.done) { throw new StateError("this transaction already ran (or was discarded)"); }
             Resp.encodeCommand(self.buf, name, args);
+            self.queued += 1;
+            return self;
+        }
+        // The same with the arguments one by one: tx.command("DECRBY", key, 10).
+        fn command(name: string, ...args: any) -> RedisTransaction {
+            if (self.done) { throw new StateError("this transaction already ran (or was discarded)"); }
+            Resp.encode(self.buf, name, ...args);
             self.queued += 1;
             return self;
         }

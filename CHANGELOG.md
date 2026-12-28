@@ -6,6 +6,23 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- **Needs grav 1.24.0-beta.8 or later.**
+- **Any number of arguments:** `del("a", "b")`, `mGet(...keys)`, `sAdd("tags", "red", "blue")`,
+  `rPush("queue", job1, job2)`, and the same for `watch`, `hDel`, `hMGet`, `lPush`, `sRem`,
+  `zRem`, `sUnion`, `sInter`, `sDiff`, `exists` (two keys or more) and `command` (on a
+  connection, a pipeline, a transaction and `Redis`). The versions that take an array stay.
+- The one-value versions of `del`, `lPush`, `rPush` and `sAdd` became the variadic ones. Calls
+  read the same, except one that named the argument (`del(key: "a")`), which no longer compiles.
+- `close()` from another thread ends a `subscribe()` or a command waiting for its reply with a
+  `NetError`.
+- Commands are encoded into a buffer the connection keeps, and the typed ones build no array of
+  arguments: about 8% fewer instructions in the benchmark. Round trips still take most of the
+  time.
+- Inside a span, a command's own span starts once it has the connection, so waiting for
+  another thread's command is no longer part of it.
+- Tests start a `redis-server` of their own. They used to empty database 9 of the server on
+  port 6379 unless `REDIS_URL` said otherwise.
+
 ## 0.3.0 (2026-12-11)
 
 ### Requirements

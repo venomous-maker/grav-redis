@@ -44,9 +44,30 @@ namespace redis {
         // pipeline encodes many commands into one buffer this way before sending
         // any of them (one write() for the whole batch, not one per command).
         static fn encodeCommand(sb: StringBuilder, name: string, args: Array<any>) {
-            sb.appendChar(42).appendInt(args.size() + 1).appendChar(13).appendChar(10);   // '*'
-            Resp.writeBulk(sb, name);
+            Resp.start(sb, name, args.size());
             for (a in args) { Resp.writeBulk(sb, Resp.text(a)); }
+        }
+        // The same with the arguments one by one.
+        static fn encode(sb: StringBuilder, name: string, ...args: any) {
+            Resp.checkArgs(name, ...args);
+            Resp.start(sb, name, args.length);
+            for (a in args) { Resp.writeBulk(sb, Resp.text(a)); }
+        }
+        // Empties `sb` and starts a command in it: `name`, with `args` bulk strings to come.
+        static fn header(sb: StringBuilder, name: string, args: int) {
+            sb.clear();
+            Resp.start(sb, name, args);
+        }
+        private static fn start(sb: StringBuilder, name: string, args: int) {
+            sb.appendChar(42).appendInt(args + 1).append("\r\n");
+            Resp.writeBulk(sb, name);
+        }
+        // An Array<string> given where the arguments go one by one is one value, not its
+        // elements, and would be sent as its text: ValueError instead.
+        static fn checkArgs(name: string, ...args: any) {
+            if (args.length == 1 && args[0] is Array<string>) {
+                throw new ValueError("${name}: an Array<string> cannot stand for the arguments: give an Array<any>, or each one by itself");
+            }
         }
         // Writes one command in its own write().
         static fn writeCommand(conn: TcpStream, name: string, args: Array<any>) {
@@ -54,12 +75,15 @@ namespace redis {
             Resp.encodeCommand(sb, name, args);
             conn.write(sb.toString());
         }
-        private static fn writeBulk(sb: StringBuilder, a: string) {
-            sb.appendChar(36).appendInt(a.length).appendChar(13).appendChar(10).append(a).appendChar(13).appendChar(10);   // '$'
+        // Appends one bulk string.
+        static fn writeBulk(sb: StringBuilder, a: string) {
+            sb.appendChar(36).appendInt(a.length).append("\r\n").append(a).append("\r\n");
         }
+        // A reply as text (a bulk or simple string as it is, with no copy).
+        static fn string(r: any) -> string { return r is string ? r as string : "${r}"; }
         // The signed number after a reply line's type byte (":42", "$-1", "*3"),
         // read in place: no slice of the line just to parse it.
-        private static fn header(line: string) -> long {
+        private static fn number(line: string) -> long {
             let i = 1;
             let n = line.length;
             let neg = n > 1 && line[1] == ('-' as byte);
@@ -81,16 +105,16 @@ namespace redis {
             let kind = line[0];
             if (kind == ('+' as byte)) { return line[1..]; }
             if (kind == ('-' as byte)) { throw new RedisError(line[1..]); }
-            if (kind == (':' as byte)) { return Resp.header(line); }
+            if (kind == (':' as byte)) { return Resp.number(line); }
             if (kind == ('$' as byte)) {
-                let n = Resp.header(line) as int;
+                let n = Resp.number(line) as int;
                 if (n < 0) { return null; }
                 let text = conn.readText(n);
                 conn.skip(2);                            // the trailing "\r\n"
                 return text;
             }
             if (kind == ('*' as byte)) {
-                let n = Resp.header(line) as int;
+                let n = Resp.number(line) as int;
                 if (n < 0) { return null; }
                 let out = new Array<any>();
                 out.reserve(n);

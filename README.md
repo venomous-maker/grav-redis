@@ -49,6 +49,8 @@ import "grav-redis"
 use redis.*
 ```
 
+Needs Grav 1.24.0-beta.8 or newer (for methods that take any number of arguments).
+
 ## Connecting
 
 ```typescript
@@ -64,7 +66,8 @@ o.host = "host"; o.port = 6380; o.tls = true; o.database = 2
 let r = new RedisConnection(o)
 ```
 
-`r.close()` closes it; `r.isOpen()` says whether it still is. Reads and
+`r.close()` closes it, from any thread: one that waits for a reply or sits in
+`subscribe()` gets a `NetError`. `r.isOpen()` says whether it still is. Reads and
 writes with no `timeout` option wait forever (as Redis itself does); set one
 if a hung connection should fail instead of blocking.
 
@@ -92,15 +95,15 @@ r.getDel("name")                          // the value, removing the key
 r.append("name", "!")                     // the new length
 r.strLen("name")
 r.incr("hits"); r.decr("hits")            // incrBy, decrBy, incrByFloat
-r.mGet(["a", "b", "nope"])                // ["1", "2", null]
+r.mGet("a", "b", "nope")                  // ["1", "2", null]
 r.mSet(values)                            // HashMap<string, any>
 ```
 
 ## Keys
 
 ```typescript
-r.del("a")                      // del(["a", "b", ...]) too
-r.exists("a")                   // bool; exists(["a", "b"]) -> how many
+r.del("a"); r.del("a", "b")     // how many there were
+r.exists("a")                   // bool; exists("a", "b") -> how many
 r.expire("a", 60)               // pExpire (ms), expireAt (unix seconds)
 r.ttl("a")                      // seconds left; -1 none, -2 no such key
 r.persist("a")                  // drops the expiry
@@ -129,17 +132,18 @@ r.hSet("user:1", "name", "Ada")
 r.hSet("user:1", values)                 // several at once (HashMap<string, any>)
 r.hGet("user:1", "name")
 r.hGetAll("user:1")                      // HashMap<string, string>
-r.hDel("user:1", ["name"])
+r.hMGet("user:1", "name", "role")        // in order, null for a missing one
+r.hDel("user:1", "name", "role")
 r.hIncrBy("user:1", "visits", 1)
 
-r.rPush("queue", "job1"); r.lPush("queue", "first")
+r.rPush("queue", "job1", "job2"); r.lPush("queue", "first")
 r.lRange("queue", 0, -1)
 r.lPop("queue"); r.rPop("queue")
 r.blPop(["queue"], 5)                    // waits up to 5 seconds; [key, value] or null
 
-r.sAdd("tags", "red"); r.sAdd("tags", "blue")
+r.sAdd("tags", "red", "blue"); r.sRem("tags", "blue")
 r.sMembers("tags"); r.sIsMember("tags", "red")
-r.sUnion(["tags", "other"])              // sInter, sDiff; ...store variants need command()
+r.sUnion("tags", "other")                // sInter, sDiff; ...store variants need command()
 
 r.zAdd("scores", 10.0, "ada")
 r.zAdd("scores", scored)                 // HashMap<string, double>
@@ -148,17 +152,30 @@ r.zScore("scores", "ada"); r.zRank("scores", "ada")
 r.zIncrBy("scores", 5.0, "ada")
 ```
 
+**Several at once.** `del`, `mGet`, `watch`, `sUnion`, `sInter`, `sDiff`, `hDel`, `hMGet`,
+`lPush`, `rPush`, `sAdd`, `sRem`, `zRem` and `command` take any number of arguments, or one
+array of them. Keys and fields you already have in an array can also be spread:
+
+```typescript
+let keys: Array<string> = ["a", "b"]
+r.del(...keys)                           // the same as r.del(keys)
+let members: Array<any> = ["red", 7]     // members and values are `any`: an Array<any>
+r.sAdd("tags", ...members)
+```
+
+`exists` counts with two keys or more, or an array: `exists("a")` is a `bool`.
+
 ## Anything else: the raw command
 
 Every typed method above is built on one escape hatch, for whatever is not
-wrapped: `command(name, args)` sends it and gives back the reply as a plain
+wrapped: `command(name, ...args)` sends it and gives back the reply as a plain
 value (a string, a long, null, or an `Array<any>` for a multi-bulk reply),
 throwing `RedisError` for a `-ERR ...` one.
 
 ```typescript
-r.command("OBJECT", ["ENCODING", "name"])
-r.command("CLIENT", ["GETNAME"])
-r.command("CONFIG", ["GET", "maxmemory"])
+r.command("OBJECT", "ENCODING", "name")
+r.command("CLIENT", "GETNAME")
+r.command("CONFIG", ["GET", "maxmemory"])   // an Array<any> works too
 ```
 
 ## Pipelining
@@ -169,7 +186,7 @@ the replies are not needed until they are all in.
 
 ```typescript
 let results = r.pipeline(fn(p: RedisPipeline) {
-    for (i in 0..1000) { p.command("INCR", ["counter:${i}"]) }
+    for (i in 0..1000) { p.command("INCR", "counter:${i}") }
 })
 ```
 
@@ -177,20 +194,20 @@ let results = r.pipeline(fn(p: RedisPipeline) {
 
 ```typescript
 let out = r.transaction(new Array<string>(), fn(tx: RedisTransaction) {
-    tx.command("DECRBY", ["from", "10"])
-    tx.command("INCRBY", ["to", "10"])
+    tx.command("DECRBY", "from", 10)
+    tx.command("INCRBY", "to", 10)
 })
 
 // Optimistic locking: watch() keys, and exec() gives null if one changed first.
-r.watch(["balance"])
+r.watch("balance")
 let tx = r.multi()
-tx.command("GET", ["balance"])
+tx.command("GET", "balance")
 let result = tx.exec()                    // null: retry from watch()
 
 // Or let transaction() retry it for you (3 attempts by default):
 r.transaction(["balance"], fn(tx: RedisTransaction) {
     let balance = Integer.parseOr(r.get("balance"), 0)
-    tx.command("SET", ["balance", balance - 10])
+    tx.command("SET", "balance", balance - 10)
 })
 ```
 
@@ -239,7 +256,7 @@ allows, then runs `body` with every read and write bounded by its deadline:
 ```typescript
 // inside an HTTP handler: give up when the request's time is up
 pool.with(req.context(), fn(r: RedisConnection) {
-    r.command("BLPOP", ["jobs", 5])
+    r.command("BLPOP", "jobs", 5)
 })
 ```
 
@@ -273,12 +290,16 @@ HyperLogLog, and the admin/introspection commands (`CLIENT`, `CONFIG`,
 
 ## Tests
 
-Against a real Redis server (`REDIS_URL`, default `redis://127.0.0.1:6379/9`;
-database 9, flushed before each test — do not point this at one with data you
-want):
+```bash
+grav test tests/redis.grav
+```
+
+The tests start a `redis-server` of their own on a free port and stop it at the end, so it
+must be on PATH. To use another server, name it in `REDIS_URL`; its database is **flushed**
+before each test:
 
 ```bash
-REDIS_URL="redis://127.0.0.1:6379/9" grav test tests/redis.grav
+REDIS_URL="redis://127.0.0.1:6400/9" grav test tests/redis.grav
 ```
 
 ## License

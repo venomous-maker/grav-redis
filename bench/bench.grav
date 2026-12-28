@@ -4,9 +4,9 @@ import "std"
 import "../src/redis.grav"
 use redis.*
 
-fn main() {
-    let n = Integer.parseOr(argc() > 1 ? argv(1) : "20000", 20000) as int;
-    let url = argc() > 2 ? argv(2) : "redis://127.0.0.1:54400/9";
+fn main(args: Array<string>) {
+    let n = Integer.parseOr(args.isEmpty() ? "20000" : args[0], 20000) as int;
+    let url = args.size() > 1 ? args[1] : "redis://127.0.0.1:54400/9";
     let r = RedisConnection.open(url);
     r.flushDb();
 
