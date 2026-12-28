@@ -1,6 +1,6 @@
 name = "grav-redis"
 lib = "src/redis.grav"
-grav = ">=1.24.0-beta.8"
+grav = ">=1.24.0"
 paths = ["src"]
 
 [dependencies]

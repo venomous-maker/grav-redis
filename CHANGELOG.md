@@ -6,7 +6,7 @@ compiler versions it builds with.
 
 ## Unreleased
 
-- **Needs grav 1.24.0-beta.8 or later.**
+- **Needs grav 1.24.0 or later.**
 - **Any number of arguments:** `del("a", "b")`, `mGet(...keys)`, `sAdd("tags", "red", "blue")`,
   `rPush("queue", job1, job2)`, and the same for `watch`, `hDel`, `hMGet`, `lPush`, `sRem`,
   `zRem`, `sUnion`, `sInter`, `sDiff`, `exists` (two keys or more) and `command` (on a
