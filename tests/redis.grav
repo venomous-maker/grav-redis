@@ -1,14 +1,42 @@
-// grav-redis's tests, against the server REDIS_URL names ("redis://127.0.0.1:6379"
-// by default): strings, keys, hashes, lists, sets, sorted sets, pipelining,
+// grav-redis's tests. They start a redis-server of their own on a free port (it must be
+// on PATH), or use the one REDIS_URL names, whose database they empty: strings, keys, hashes, lists, sets, sorted sets, pipelining,
 // transactions, pub/sub, scripting and the named-connection facade.
 import "std"
+import "std/net"
 import "../src/redis.grav"
 use redis.*
 
-fn url() -> string {
-    let u = env("REDIS_URL");
-    return u == "" ? "redis://127.0.0.1:6379/9" : u;
+// The server the tests start, once, and stop when the last one ends.
+class Server {
+    private static address: string = ""
+    private static child: Child = null
+    private static dir: string = ""
+    static fn url() -> string {
+        if (Server.address != "") { return Server.address; }
+        let given = OS.getEnvOr("REDIS_URL", "");
+        if (given != "") { Server.address = given; return given; }
+        Server.dir = OS.getEnvOr("TMPDIR", "/tmp") + "/grav-redis-${OS.pid()}";
+        Dir.create(Server.dir);
+        let port = Net.freePort();
+        Server.child = new Command("redis-server").args(["--port", "${port}", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no",
+            "--dir", Server.dir, "--logfile", "log"]).spawn();
+        let until = Time.monotonicMs() + 10000;
+        while (!Net.isReachable("127.0.0.1", port, 200)) {
+            if (Time.monotonicMs() > until) { throw new StateError("redis-server did not start on ${port}"); }
+            Time.sleepMs(20);
+        }
+        Server.address = "redis://127.0.0.1:${port}/9";
+        return Server.address;
+    }
+    static fn stop() {
+        if (Server.child == null) { return; }
+        Server.child.kill();
+        Server.child.wait();
+        Server.child = null;
+        Dir.removeAll(Server.dir);
+    }
 }
+fn url() -> string { return Server.url(); }
 
 fn fresh() -> RedisConnection {
     let r = RedisConnection.open(url());
@@ -332,3 +360,82 @@ test "a pool's wait for a connection ends with the context" {
     assertEq(got, "PONG");
     pool.close();
 }
+
+test "any number of keys, fields, members or values, one by one, in an array or spread" {
+    let r = fresh();
+    for (k in ["a", "b", "c", "d", "e"]) { r.set(k, "v" + k); }
+    let two = new Array<string>();
+    two.push("a"); two.push("b");
+    assertEq("${r.mGet("a", "nope", "c")} ${r.mGet(...two)} ${r.mGet(two)}", "[\"va\", null, \"vc\"] [\"va\", \"vb\"] [\"va\", \"vb\"]");
+    assertEq("${r.exists("a")} ${r.exists("nope")} ${r.exists("a", "nope", "b", "c")} ${r.exists("a", "a")} ${r.exists(two)}", "true false 3 2 2");
+    assertEq("${r.del("a")} ${r.del("a", "b", "c")} ${r.del(["d", "nope"])} ${r.del(...["e"])}", "1 2 1 1");
+
+    let mixed = new Array<any>();
+    mixed.push("x"); mixed.push(7); mixed.push(true);
+    assertEq("${r.rPush("l", "one")} ${r.rPush("l", "two", 3)} ${r.rPush("l", mixed)} ${r.rPush("l", ...mixed)} ${r.lPush("l", "b", "a")}", "1 3 6 9 11");
+    assertEq(Str.join(r.lRange("l", 0, -1), " "), "a b one two 3 x 7 1 x 7 1");
+    assertEq("${r.sAdd("s", "x", "y", 1)} ${r.sAdd("s", "x", "z")} ${r.sAdd("t", ["y", 1])}", "3 1 2");
+    assertEq("${r.sInter("s", "t").size()} ${r.sUnion("s", "t").size()} ${r.sDiff("s", "t").size()} ${r.sDiff(["s", "t"]).size()}", "2 4 2 2");
+    assertEq("${r.sRem("s", "x", "y")} ${r.sRem("s", 1)} ${r.sCard("s")}", "2 1 1");
+    r.zAdd("z", 1.0, "m1"); r.zAdd("z", 2.0, "m2");
+    assertEq("${r.zRem("z", "m1", "m2", "m3")}", "2");
+    r.hSet("h", "f1", 1); r.hSet("h", "f2", 2);
+    assertEq("${r.hMGet("h", "f2", "nope", "f1")} ${r.hDel("h", "f1", "f2", "f3")}", "[\"2\", null, \"1\"] 2");
+
+    // The raw command, a pipeline and a transaction.
+    r.command("SET", "raw", 5);
+    assertEq("${r.command("GET", "raw")} ${r.command("PING")} ${r.command("PING", ["hi"])}", "5 PONG hi");
+    let out = r.pipeline(fn(p: RedisPipeline) { p.command("INCRBY", "raw", 2).command("GET", ["raw"]).command("PING"); });
+    assertEq("${out}", "[7, 7, PONG]");
+    r.watch("raw", "other");
+    let tx = r.multi();
+    tx.command("DECRBY", "raw", 3).command("GET", "raw");
+    assertEq("${tx.exec()}", "[4, 4]");
+
+    // None at all is the server's error; a list of strings is not one value.
+    let code = "";
+    try { r.del(); } catch (e: RedisError) { code = e.code; }
+    assertEq(code, "ERR");
+    let refused = 0;
+    try { r.command("DEL", two); } catch (e: ValueError) { refused += 1; }
+    try { r.sRem("s", two); } catch (e: ValueError) { refused += 1; }
+    assertEq("${refused} ${r.ping()}", "2 PONG");
+    r.close();
+
+    Redis.connect(RedisConnection.open(url()), "default");
+    Redis.command("MSET", "f1", 1, "f2", 2);
+    assertEq("${Redis.mGet("f1", "f2")} ${Redis.del("f1", "f2")} ${Redis.sAdd("fs", 1, 2)} ${Redis.rPush("fl", "a", "b")}", "[\"1\", \"2\"] 2 2 2");
+    Redis.disconnect();
+}
+
+test "commands of every size through the same buffer" {
+    let r = fresh();
+    for (n in [1, 100, 70000, 3, 300000, 0, 40]) {
+        let v = Str.repeat("é", n);
+        r.set("big", v);
+        assertEq(r.get("big") == v, true);
+    }
+    r.close();
+}
+
+test "close() from another thread ends a subscribe and a blocking command" {
+    for (blocking in [false, true]) {
+        let c = RedisConnection.open(url());
+        let how = new Channel<string>(1);
+        let t = Thread.spawn(fn() {
+            try {
+                if (blocking) { c.blPop(["nothing-comes"], 20); } else { c.subscribe(["quiet"], fn(ch: string, m: string) {}); }
+                how.send("returned");
+            } catch (e: NetError) { how.send("NetError"); }
+        });
+        Time.sleepMs(200);
+        let t0 = Time.monotonicMs();
+        c.close();
+        assertEq(how.receive(), "NetError");
+        t.join();
+        assertEq("${Time.monotonicMs() - t0 < 3000} ${c.isOpen()}", "true false");
+    }
+}
+
+// (last: the server these tests started is stopped)
+test "the server stops" { Server.stop(); }
