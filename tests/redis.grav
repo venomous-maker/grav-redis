@@ -408,6 +408,24 @@ test "any number of keys, fields, members or values, one by one, in an array or 
     Redis.disconnect();
 }
 
+test "one value: its argument can be named, and a list stays one value or many as before" {
+    let r = fresh();
+    r.set("a", 1); r.set("b", 2);
+    assertEq("${r.del(key: "a")} ${r.del("a")} ${r.del(keys: ["b", "c"])}", "1 0 1");
+    assertEq("${r.rPush(key: "l", value: "x")} ${r.rPush("l", 7)} ${r.lPush(key: "l", value: true)} ${r.lPush("l", null as any)}", "1 2 3 4");
+    assertEq(Str.join(r.lRange("l", 0, -1), "|"), "null|1|x|7");
+    assertEq("${r.sAdd(key: "s", member: "x")} ${r.sAdd("s", "x")} ${r.sAdd("s", 2.5)}", "1 0 1");
+    // Array<any>: its elements; held as any: one value
+    let items: Array<any> = [1, "two"];
+    assertEq("${r.rPush("m", items)} ${r.rPush("m", [3, 4])} ${r.rPush("m", items as any)}", "2 4 5");
+    r.close();
+
+    Redis.connect(RedisConnection.open(url()), "default");
+    Redis.set("k", "v");
+    assertEq("${Redis.del(key: "k")} ${Redis.lPush(key: "fl", value: 1)} ${Redis.rPush(key: "fl", value: 2)} ${Redis.sAdd(key: "fs", member: 3)}", "1 1 2 1");
+    Redis.disconnect();
+}
+
 test "commands of every size through the same buffer" {
     let r = fresh();
     for (n in [1, 100, 70000, 3, 300000, 0, 40]) {
