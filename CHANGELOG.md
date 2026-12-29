@@ -6,6 +6,14 @@ compiler versions it builds with.
 
 ## Unreleased
 
+- Needs grav 1.25.0 or later.
+- The one-value versions of `del`, `lPush`, `rPush` and `sAdd` are back beside the variadic
+  ones, on a connection and on `Redis`, so the argument can be named again:
+  `del(key: "a")`, `rPush(key: "queue", value: job)`. Other calls do what they did.
+- `lPush`, `rPush` and `sAdd` of a connection no longer compile with a bare `null` for the
+  value: it could be one value or the list (it was taken for the list, with a warning).
+  Write `null as any`.
+
 ## 0.4.0 (2026-12-29)
 
 - **Needs grav 1.24.0 or later.**
