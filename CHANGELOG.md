@@ -6,6 +6,8 @@ compiler versions it builds with.
 
 ## Unreleased
 
+## 0.5.0 (2026-12-29)
+
 - Needs grav 1.25.0 or later.
 - The one-value versions of `del`, `lPush`, `rPush` and `sAdd` are back beside the variadic
   ones, on a connection and on `Redis`, so the argument can be named again:
