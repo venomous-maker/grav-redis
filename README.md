@@ -102,7 +102,7 @@ r.mSet(values)                            // HashMap<string, any>
 ## Keys
 
 ```typescript
-r.del("a"); r.del("a", "b")     // how many there were
+r.del("a"); r.del("a", "b")     // how many there were; also del(key: "a")
 r.exists("a")                   // bool; exists("a", "b") -> how many
 r.expire("a", 60)               // pExpire (ms), expireAt (unix seconds)
 r.ttl("a")                      // seconds left; -1 none, -2 no such key
