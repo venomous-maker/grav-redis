@@ -398,6 +398,7 @@ namespace redis {
 
         // ── keys ──────────────────────────────────────────────────────────────────
         // How many of the keys there were: del("a"), del("a", "b"), del(...keys).
+        fn del(key: string) -> long { return RedisConnection.toLong(self.send("DEL", null, key), 0); }
         fn del(...keys: string) -> long { return RedisConnection.toLong(self.send("DEL", null, ...keys), 0); }
         fn del(keys: Array<string>) -> long { return RedisConnection.toLong(self.send("DEL", null, ...keys), 0); }
         fn exists(key: string) -> bool { return self.command("EXISTS", key) == 1; }
@@ -505,8 +506,10 @@ namespace redis {
 
         // ── lists ─────────────────────────────────────────────────────────────────
         fn lPush(key: string, values: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("LPUSH", key, ...values), 0); }
+        fn lPush(key: string, value: any) -> long { return RedisConnection.toLong(self.sendTo("LPUSH", key, value), 0); }
         fn lPush(key: string, ...values: any) -> long { return RedisConnection.toLong(self.sendTo("LPUSH", key, ...values), 0); }
         fn rPush(key: string, values: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("RPUSH", key, ...values), 0); }
+        fn rPush(key: string, value: any) -> long { return RedisConnection.toLong(self.sendTo("RPUSH", key, value), 0); }
         fn rPush(key: string, ...values: any) -> long { return RedisConnection.toLong(self.sendTo("RPUSH", key, ...values), 0); }
         fn lPop(key: string) -> string? { return RedisConnection.orNull(self.command("LPOP", key)); }
         fn rPop(key: string) -> string? { return RedisConnection.orNull(self.command("RPOP", key)); }
@@ -533,6 +536,7 @@ namespace redis {
 
         // ── sets ──────────────────────────────────────────────────────────────────
         fn sAdd(key: string, members: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("SADD", key, ...members), 0); }
+        fn sAdd(key: string, member: any) -> long { return RedisConnection.toLong(self.sendTo("SADD", key, member), 0); }
         fn sAdd(key: string, ...members: any) -> long { return RedisConnection.toLong(self.sendTo("SADD", key, ...members), 0); }
         fn sRem(key: string, members: Array<any>) -> long { return RedisConnection.toLong(self.sendTo("SREM", key, ...members), 0); }
         fn sRem(key: string, ...members: any) -> long {
